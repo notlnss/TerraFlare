@@ -1451,11 +1451,11 @@ def parse_uploaded_gt_csv(uploaded_file, grid_df: pd.DataFrame, target_week: dat
 
 @st.cache_data(ttl=3600)
 def fetch_firms_hotspots(bbox: tuple, map_key: str, days: int = 5):
-    """Tarik hotspot MODIS terbaru (Terra & Aqua) (rentang 1..5 hari, cache 1 jam)."""
+    """Tarik hotspot VIIRS terbaru dari S-NPP, NOAA-20, dan NOAA-21 (rentang 1..5 hari, cache 1 jam)."""
     days_valid = int(np.clip(days, 1, 5))
     lon_min, lat_min, lon_max, lat_max = bbox
     area = f"{lon_min:.3f},{lat_min:.3f},{lon_max:.3f},{lat_max:.3f}"
-    sources = ["MODIS_NRT"]  # setara dengan histori GEE FIRMS (MODIS 1 km)
+    sources = ["VIIRS_SNPP_NRT", "VIIRS_NOAA20_NRT", "VIIRS_NOAA21_NRT"]
 
     dfs = []
     for src in sources:
@@ -3050,7 +3050,7 @@ aktif_ver = meta.get("version", "13.1-kec-14d-ensemble") if meta is not None els
 with st.sidebar:
     st.subheader("Wilayah dan waktu")
     wilayah = st.selectbox("Provinsi", list(PROVINSI_GAUL.keys()))
-    target_week = st.date_input("Minggu target", value=date.today(), max_value=date.today())
+    target_week = st.date_input("Minggu target", value=date.today() + timedelta(days=7))
 
     st.subheader("Ambang peringatan")
     use_calibration = True
@@ -3305,10 +3305,6 @@ with tab_peta:
                         )
                         try:
                             firms_df = fetch_firms_hotspots(bbox, firms_key, days=5)
-                            # Hanya pakai deteksi 7 hari sebelum tanggal target (cegah data leakage)
-                            if len(firms_df) > 0:
-                                tgl = pd.to_datetime(firms_df["acq_date"], errors="coerce").dt.date
-                                firms_df = firms_df[(tgl >= target_week - timedelta(days=7)) & (tgl < target_week)]
                             st.toast(f"NASA FIRMS ditarik: {len(firms_df)} titik panas (5 hari terakhir).")
                         except Exception as e:
                             st.warning(f"Gagal menarik NASA FIRMS: {e}")
@@ -3318,7 +3314,7 @@ with tab_peta:
                 # Tarik Ground Truth lebih dulu agar bisa dipakai baik di mode Kecamatan maupun Sel
                 has_gt = False
                 gt_label_src = ""
-                if gt_source == "Unggah CSV hotspot":
+                if gt_source == "Upload CSV Hotspot (NASA FIRMS / SiPongi+)":
                     if uploaded_gt_csv is not None:
                         try:
                             gt_df = parse_uploaded_gt_csv(uploaded_gt_csv, grid_df, target_week, horizon_days=horizon_days)

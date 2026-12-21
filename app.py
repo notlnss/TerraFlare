@@ -4037,3 +4037,4 @@ with tab_info:
                 st.dataframe(extras["val_spat"], width="stretch", hide_index=True)
     else:
         st.info("Muat artefak model untuk melihat informasi validasi.")
+ 

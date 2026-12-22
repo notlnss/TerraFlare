@@ -1684,4 +1684,411 @@ def bangun_fitur_bersih(
     df["nb1_sum26_max"] = nb1_max
 
     coords_km = np.column_stack([
-        df["lat"].to_numpy() * 110
+        df["lat"].to_numpy() * 110.574,
+        df["lon"].to_numpy() * 111.320 * np.cos(np.radians(df["lat"].mean())),
+    ])
+    aktif = np.flatnonzero(cnt_lag0 > 0)
+    df["dist_aktif_lag0_km"] = np.minimum(cKDTree(coords_km[aktif]).query(coords_km, k=1)[0], 250.0) if len(aktif) > 0 else 250.0
+
+    df["nb1_wc_tree"] = W1_mean @ df["wc_tree"].to_numpy(dtype=np.float32)
+    df["nb1_wc_crop"] = W1_mean @ df["wc_crop"].to_numpy(dtype=np.float32)
+    df["nb1_peat_ml"] = W1_mean @ df["peat_ml"].to_numpy(dtype=np.float32)
+    df["edge_tree_shrub"] = df["wc_tree"] * df["wc_shrub"]
+    df["edge_tree_crop"] = df["wc_tree"] * df["wc_crop"]
+    df["peat_x_shrub"] = df["peat_ml"] * df["wc_shrub"]
+
+    woy = float(target_week.isocalendar()[1])
+    df["sin_woy"] = math.sin(2 * math.pi * woy / 52.1775)
+    df["cos_woy"] = math.cos(2 * math.pi * woy / 52.1775)
+    df["reg_cnt_per_cell_lag0"] = float(cnt_lag0.sum()) / float(n_cells)
+    df["reg_act_rate_lag0"] = float((cnt_lag0 > 0).sum()) / float(n_cells)
+    df["reg_cnt_per_cell_sum4"] = float(cnt_sum4.sum()) / float(n_cells)
+
+    if era5_df is not None and len(era5_df) > 0:
+        df = df.merge(era5_df, on="sel_id", how="left")
+    for c, v in [
+        ("vpd_lag0", 0.5), ("vpd_4w", 0.5), ("vpd_delta4w", 0.0), ("tmax_lag0", 29.5),
+        ("wind_lag0", 1.5), ("u10_lag0", 0.0), ("v10_lag0", 0.0),
+        ("soil_moist_lag0", 0.40), ("soil_moist_delta4w", 0.0),
+    ]:
+        if c not in df.columns:
+            df[c] = v
+        df[c] = df[c].fillna(v)
+
+    if ndmi_df is not None and len(ndmi_df) > 0:
+        df = df.merge(ndmi_df, on="sel_id", how="left")
+    for c, v in [("ndmi_lag0", 0.30), ("ndmi_delta4w", 0.0)]:
+        if c not in df.columns:
+            df[c] = v
+        df[c] = df[c].fillna(v)
+
+    df["peat_x_vpd"] = df["peat_ml"] * df["vpd_lag0"]
+    df["peat_x_dry_soil"] = df["peat_ml"] * (1.0 - np.clip(df["soil_moist_lag0"], 0.0, 1.0))
+    df["shrub_x_vpd"] = df["wc_shrub"] * df["vpd_lag0"]
+    df["rain_ratio_1w_13w"] = df["rain_lag0"] / (df["rain_13w"] / 13.0 + 1.0)
+
+    consec_lag1 = df["consec_from_lag1"].to_numpy(dtype=np.float32) if "consec_from_lag1" in df.columns else np.zeros(n_cells, dtype=np.float32)
+    df["consec_active_weeks"] = np.where(cnt_lag0 > 0, consec_lag1 + 1.0, 0.0).astype(np.float32)
+    df["cnt_trend_1w"] = (cnt_lag0 - cnt_lag1).astype(np.float32)
+    df["cnt_ratio_1w_4w"] = (cnt_lag0 / (cnt_sum4 / 4.0 + 1.0)).astype(np.float32)
+    veg_fuel = (df["wc_tree"].to_numpy(dtype=np.float32) + df["wc_shrub"].to_numpy(dtype=np.float32))
+    df["fuel_remaining_proxy"] = (veg_fuel * np.exp(-0.15 * df["cnt_sum13"].to_numpy(dtype=np.float32))).astype(np.float32)
+    df["nb_minus_self_lag0"] = ((nb_lag0 / 8.0) - cnt_lag0).astype(np.float32)
+    df["nb_growth_1w"] = (nb_lag0 - nb_lag1).astype(np.float32)
+
+    u_lag0 = df["u10_lag0"].to_numpy(dtype=np.float32)
+    v_lag0 = df["v10_lag0"].to_numpy(dtype=np.float32)
+    wind_lag0 = df["wind_lag0"].to_numpy(dtype=np.float32)
+    w_mag = np.hypot(u_lag0, v_lag0)
+    wu = np.divide(u_lag0, w_mag, out=np.zeros_like(u_lag0), where=w_mag > 1e-4)
+    wv = np.divide(v_lag0, w_mag, out=np.zeros_like(v_lag0), where=w_mag > 1e-4)
+
+    upwind_fire = np.zeros(n_cells, dtype=np.float32)
+    for ux, uy, W_d in dir_mats:
+        upwind_fire += np.maximum(0.0, wu * ux + wv * uy) * (W_d @ cnt_lag0)
+
+    df["upwind_fire_lag0"] = upwind_fire.astype(np.float32)
+    df["upwind_fire_x_wind"] = (upwind_fire * wind_lag0).astype(np.float32)
+    df["downwind_clear_flag"] = (upwind_fire * (cnt_lag0 == 0).astype(np.float32)).astype(np.float32)
+
+    for c in fitur_model:
+        if c not in df.columns:
+            df[c] = 0.0
+        df[c] = df[c].fillna(0.0).astype(np.float32)
+
+    return df
+
+
+PROV_ORDER_V13 = ["Riau", "Jambi", "Sumatera Selatan", "Kalimantan Barat", "Kalimantan Tengah"]
+
+
+def bangun_fitur_kecamatan_v13(
+    grid_df: pd.DataFrame,
+    stat_df: pd.DataFrame,
+    kec_map_df: pd.DataFrame,
+    prov_name: str,
+    target_week: date,
+    fitur_model: list,
+    meta: dict,
+    cuaca_df: pd.DataFrame = None,
+    firms_df: pd.DataFrame = None,
+    hist_week_mat: np.ndarray = None,
+    era5_df: pd.DataFrame = None,
+    ndmi_df: pd.DataFrame = None,
+    climatology_df: pd.DataFrame = None,
+    gt_df: pd.DataFrame = None,
+):
+    base = grid_df.merge(stat_df, on="sel_id", how="left")
+    base = base.merge(kec_map_df[["sel_id", "kecamatan", "kab_gadm", "kec_key"]], on="sel_id", how="left")
+    base["kecamatan"] = base["kecamatan"].fillna("Lainnya").astype(str)
+    base["kab_gadm"] = base["kab_gadm"].fillna("UnknownKab").astype(str)
+    base["kec_key"] = base["kec_key"].fillna("UnknownKab::Lainnya").astype(str)
+    base["kabupaten"] = base["kabupaten"].fillna(base["kab_gadm"]).astype(str) if "kabupaten" in base.columns else base["kab_gadm"]
+
+    if cuaca_df is not None and len(cuaca_df) > 0:
+        base = base.merge(cuaca_df, on="sel_id", how="left")
+    for c_nm, d_val in [("rain_lag0", 35.0), ("rain_4w", 140.0), ("rain_9w", 315.0), ("rain_13w", 455.0), ("dry_4w", 12.0)]:
+        if c_nm not in base.columns:
+            base[c_nm] = d_val
+        base[c_nm] = base[c_nm].fillna(d_val).astype(np.float32)
+
+    if era5_df is not None and len(era5_df) > 0:
+        base = base.merge(era5_df, on="sel_id", how="left")
+    for c_nm, d_val in [
+        ("vpd_lag0", 0.5), ("vpd_4w", 0.5), ("vpd_delta4w", 0.0),
+        ("tmax_lag0", 29.5), ("wind_lag0", 1.5), ("u10_lag0", 0.0), ("v10_lag0", 0.0),
+        ("soil_moist_lag0", 0.40), ("soil_moist_delta4w", 0.0),
+    ]:
+        if c_nm not in base.columns:
+            base[c_nm] = d_val
+        base[c_nm] = base[c_nm].fillna(d_val).astype(np.float32)
+
+    if ndmi_df is not None and len(ndmi_df) > 0:
+        base = base.merge(ndmi_df, on="sel_id", how="left")
+    for c_nm, d_val in [("ndmi_lag0", 0.30), ("ndmi_delta4w", 0.0)]:
+        if c_nm not in base.columns:
+            base[c_nm] = d_val
+        base[c_nm] = base[c_nm].fillna(d_val).astype(np.float32)
+
+    if gt_df is not None and len(gt_df) > 0:
+        base = base.merge(gt_df, on="sel_id", how="left")
+        base["gt_cnt"] = base["gt_cnt"].fillna(0.0).astype(np.float32)
+    else:
+        base["gt_cnt"] = np.nan
+
+    for st_c in [
+        "wc_tree", "wc_shrub", "wc_grass", "wc_crop", "wc_built",
+        "wc_water", "wc_wetland", "loss_pre2016", "tree2000", "peat_ml", "elev_mean",
+    ]:
+        if st_c not in base.columns:
+            base[st_c] = 0.0
+        base[st_c] = base[st_c].fillna(0.0).astype(np.float32)
+
+    n_cells = len(base)
+    wk_c = hist_week_mat.astype(np.float32, copy=True) if (hist_week_mat is not None and hist_week_mat.shape == (104, n_cells)) else np.zeros((104, n_cells), dtype=np.float32)
+
+    if firms_df is not None and len(firms_df) > 0:
+        live_cnt = np.zeros(n_cells, dtype=np.float32)
+        tree_l = cKDTree(base[["lat", "lon"]].to_numpy())
+        dists, idxs = tree_l.query(firms_df[["latitude", "longitude"]].to_numpy(), k=1)
+        valid = dists <= 0.04
+        for idx in idxs[valid]:
+            live_cnt[idx] += 1.0
+        wk_c[0] = np.maximum(wk_c[0], live_cnt)
+
+    uniq_keys = sorted(base["kec_key"].unique().tolist())
+    key_to_idx = {k: i for i, k in enumerate(uniq_keys)}
+    cell_k_idx = np.array([key_to_idx[k] for k in base["kec_key"]], dtype=np.int32)
+    K = len(uniq_keys)
+    kec_groups = [np.flatnonzero(cell_k_idx == k) for k in range(K)]
+    n_cells_kec = np.array([len(g) for g in kec_groups], dtype=np.float32)
+
+    kec_display = [str(base["kecamatan"].iloc[g[0]]) for g in kec_groups]
+    kab_gadm_list = [str(base["kab_gadm"].iloc[g[0]]) for g in kec_groups]
+    kab_gaul_list = [
+        str(base["kabupaten"].iloc[g].mode().iloc[0]) if len(g) > 0 else kab_gadm_list[i]
+        for i, g in enumerate(kec_groups)
+    ]
+
+    lats_c = base["lat"].to_numpy(dtype=np.float64)
+    lons_c = base["lon"].to_numpy(dtype=np.float64)
+    kec_lat = np.array([lats_c[g].mean() for g in kec_groups], dtype=np.float64)
+    kec_lon = np.array([lons_c[g].mean() for g in kec_groups], dtype=np.float64)
+    kec_coords_km = np.column_stack([
+        kec_lat * 110.574,
+        kec_lon * 111.320 * np.cos(np.radians(kec_lat.mean())),
+    ])
+
+    c2i = {(r.i_lat, r.i_lon): idx for idx, r in enumerate(base.itertuples())}
+    adj_pairs = set()
+    for idx, r in enumerate(base.itertuples()):
+        k_src = int(cell_k_idx[idx])
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                if di == 0 and dj == 0:
+                    continue
+                nb = c2i.get((r.i_lat + di, r.i_lon + dj))
+                if nb is not None:
+                    k_dst = int(cell_k_idx[nb])
+                    if k_dst != k_src:
+                        adj_pairs.add((k_src, k_dst))
+
+    rows_k = [p[0] for p in adj_pairs]
+    cols_k = [p[1] for p in adj_pairs]
+    W1_sum = csr_matrix((np.ones(len(rows_k), dtype=np.float32), (rows_k, cols_k)), shape=(K, K))
+    deg1 = np.asarray(W1_sum.sum(axis=1)).ravel()
+    W1_mean = csr_matrix(W1_sum.multiply(np.divide(1.0, deg1, out=np.zeros_like(deg1), where=deg1 > 0)[:, None]))
+
+    A1 = (W1_sum.toarray() > 0)
+    A2 = ((A1.astype(np.int32) @ A1.astype(np.int32)) > 0) & (~A1) & (~np.eye(K, dtype=bool))
+    W2_sum = csr_matrix(A2.astype(np.float32))
+    deg2 = np.asarray(W2_sum.sum(axis=1)).ravel()
+    W2_mean = csr_matrix(W2_sum.multiply(np.divide(1.0, deg2, out=np.zeros_like(deg2), where=deg2 > 0)[:, None]))
+
+    nb_src, nb_dst, nb_ux, nb_uy = [], [], [], []
+    for k_tgt, k_nb in adj_pairs:
+        dx, dy = kec_lon[k_tgt] - kec_lon[k_nb], kec_lat[k_tgt] - kec_lat[k_nb]
+        norm = math.hypot(dx, dy)
+        if norm > 1e-6:
+            nb_src.append(k_tgt)
+            nb_dst.append(k_nb)
+            nb_ux.append(dx / norm)
+            nb_uy.append(dy / norm)
+    nb_src = np.asarray(nb_src, dtype=np.int32)
+    nb_dst = np.asarray(nb_dst, dtype=np.int32)
+    nb_ux = np.asarray(nb_ux, dtype=np.float32)
+    nb_uy = np.asarray(nb_uy, dtype=np.float32)
+
+    firms_wk_k = np.empty((104, K), dtype=np.float32)
+    for k_i, g in enumerate(kec_groups):
+        firms_wk_k[:, k_i] = wk_c[:, g].sum(axis=1)
+    act_wk_k = (firms_wk_k > 0).astype(np.float32)
+
+    cnt_lag0, cnt_lag1, cnt_lag2, cnt_lag3 = firms_wk_k[0], firms_wk_k[1], firms_wk_k[2], firms_wk_k[3]
+    cnt_sum4 = firms_wk_k[0:4].sum(axis=0)
+    cnt_sum8 = firms_wk_k[0:8].sum(axis=0)
+    cnt_sum13 = firms_wk_k[0:13].sum(axis=0)
+    cnt_sum26 = firms_wk_k[0:26].sum(axis=0)
+
+    act_cells_lag0 = np.array([(wk_c[0, g] > 0).sum() for g in kec_groups], dtype=np.float32)
+    act_frac_lag0 = act_cells_lag0 / np.maximum(n_cells_kec, 1.0)
+
+    weeks_since = np.full(K, 104.0, dtype=np.float32)
+    for w in range(104):
+        weeks_since = np.where((weeks_since == 104.0) & (firms_wk_k[w] > 0), float(w + 1), weeks_since)
+
+    consec_active = np.zeros(K, dtype=np.float32)
+    still_act = np.ones(K, dtype=bool)
+    for w in range(104):
+        still_act &= (firms_wk_k[w] > 0)
+        consec_active += still_act.astype(np.float32)
+        if not still_act.any():
+            break
+
+    hist_rate_104w = act_wk_k.mean(axis=0)
+    alpha = 0.15
+    ewma_state = np.zeros(K, dtype=np.float32)
+    ewma_log_state = np.zeros(K, dtype=np.float32)
+    for w in range(103, -1, -1):
+        ewma_state = alpha * act_wk_k[w] + (1.0 - alpha) * ewma_state
+        ewma_log_state = alpha * np.log1p(firms_wk_k[w]) + (1.0 - alpha) * ewma_log_state
+
+    def _agg1d(col_name: str, agg: str = "mean") -> np.ndarray:
+        arr = base[col_name].to_numpy(dtype=np.float32)
+        if agg == "max":
+            return np.array([arr[g].max() for g in kec_groups], dtype=np.float32)
+        if agg == "min":
+            return np.array([arr[g].min() for g in kec_groups], dtype=np.float32)
+        if agg == "sum":
+            return np.array([arr[g].sum() for g in kec_groups], dtype=np.float32)
+        return np.array([arr[g].mean() for g in kec_groups], dtype=np.float32)
+
+    peat_ml_mean, peat_ml_max = _agg1d("peat_ml", "mean"), _agg1d("peat_ml", "max")
+    wc_shrub_mean = _agg1d("wc_shrub", "mean")
+    rain_lag0_mean, rain_lag0_min = _agg1d("rain_lag0", "mean"), _agg1d("rain_lag0", "min")
+    rain_4w_mean, rain_4w_min = _agg1d("rain_4w", "mean"), _agg1d("rain_4w", "min")
+    rain_9w_mean, rain_13w_mean = _agg1d("rain_9w", "mean"), _agg1d("rain_13w", "mean")
+    dry_4w_mean, dry_4w_max = _agg1d("dry_4w", "mean"), _agg1d("dry_4w", "max")
+
+    vpd_lag0_mean, vpd_lag0_max = _agg1d("vpd_lag0", "mean"), _agg1d("vpd_lag0", "max")
+    vpd_4w_mean, vpd_delta4w_mean = _agg1d("vpd_4w", "mean"), _agg1d("vpd_delta4w", "mean")
+    tmax_lag0_max = _agg1d("tmax_lag0", "max")
+    wind_lag0_mean, wind_lag0_max = _agg1d("wind_lag0", "mean"), _agg1d("wind_lag0", "max")
+    sm_lag0_min, sm_lag0_mean, sm_delta4w_mean = _agg1d("soil_moist_lag0", "min"), _agg1d("soil_moist_lag0", "mean"), _agg1d("soil_moist_delta4w", "mean")
+    ndmi_lag0_min, ndmi_lag0_mean, ndmi_delta4w_mean = _agg1d("ndmi_lag0", "min"), _agg1d("ndmi_lag0", "mean"), _agg1d("ndmi_delta4w", "mean")
+    u10_mean, v10_mean = _agg1d("u10_lag0", "mean"), _agg1d("v10_lag0", "mean")
+
+    woy_int = int(target_week.isocalendar()[1])
+    used_climatology = False
+    vpd_base_m = np.full(K, float(np.median(vpd_lag0_mean)), dtype=np.float32)
+    vpd_base_s = np.full(K, max(float(np.std(vpd_lag0_mean)), 0.15), dtype=np.float32)
+    rain4_base_m = np.full(K, max(float(np.median(rain_4w_mean)), 120.0), dtype=np.float32)
+    sm_base_m = np.full(K, float(np.median(sm_lag0_mean)), dtype=np.float32)
+    ndmi_base_m = np.full(K, float(np.median(ndmi_lag0_mean)), dtype=np.float32)
+    tmax_base_m = np.full(K, float(np.median(tmax_lag0_max)), dtype=np.float32)
+    hist_rate_2016 = hist_rate_104w.copy()
+    hist_rate_ss = hist_rate_104w.copy()
+    hist_cnt_ss = ewma_log_state.copy()
+
+    if climatology_df is not None and len(climatology_df) > 0:
+        sub_cl = climatology_df[(climatology_df["provinsi"] == prov_name) & (climatology_df["woy"] == woy_int)]
+        if len(sub_cl) == 0:
+            sub_cl = climatology_df[(climatology_df["provinsi"] == prov_name) & (climatology_df["woy"] == min(woy_int, 52))]
+        if len(sub_cl) > 0:
+            cl_map = sub_cl.set_index("kec_key").to_dict(orient="index")
+            matched = 0
+            for i_k, k_key in enumerate(uniq_keys):
+                row_cl = cl_map.get(k_key)
+                if row_cl is not None:
+                    matched += 1
+                    vpd_base_m[i_k] = float(row_cl["vpd_base_mean"])
+                    vpd_base_s[i_k] = float(row_cl["vpd_base_std"])
+                    rain4_base_m[i_k] = float(row_cl["rain4_base_mean"])
+                    sm_base_m[i_k] = float(row_cl["sm_base_mean"])
+                    ndmi_base_m[i_k] = float(row_cl["ndmi_base_mean"])
+                    tmax_base_m[i_k] = float(row_cl["tmax_base_mean"])
+                    hist_rate_2016[i_k] = float(row_cl["hist_rate_2016_base"])
+                    hist_rate_ss[i_k] = float(row_cl["hist_rate_same_season"])
+                    hist_cnt_ss[i_k] = float(row_cl["hist_cnt_same_season"])
+            used_climatology = matched > 0
+
+    vpd_anom_z = (vpd_lag0_mean - vpd_base_m) / (vpd_base_s + 0.05)
+    vpd_4w_anom = vpd_4w_mean - vpd_base_m
+    rain_4w_anom_ratio = rain_4w_mean / (rain4_base_m + 5.0)
+    sm_anom = sm_lag0_mean - sm_base_m
+    ndmi_anom = ndmi_lag0_mean - ndmi_base_m
+    tmax_anom = tmax_lag0_max - tmax_base_m
+
+    nb_kec_cnt_lag0 = W1_sum @ cnt_lag0
+    nb_kec_cnt_lag1 = W1_sum @ cnt_lag1
+    nb_kec_cnt_sum4 = W1_sum @ cnt_sum4
+    nb_kec_act_frac_lag0 = W1_mean @ (cnt_lag0 > 0).astype(np.float32)
+    nb_kec_ewma_mean = W1_mean @ ewma_state
+
+    nb2_cnt_lag0 = W2_sum @ cnt_lag0
+    nb2_cnt_sum4 = W2_sum @ cnt_sum4
+    nb2_act_frac = W2_mean @ (cnt_lag0 > 0).astype(np.float32)
+    nb2_ewma_mean = W2_mean @ ewma_state
+
+    uniq_kabs = sorted(set(kab_gadm_list))
+    kab_groups = [np.array([i for i, kb in enumerate(kab_gadm_list) if kb == u], dtype=np.int32) for u in uniq_kabs]
+    kab_act_rate = np.empty(K, dtype=np.float32)
+    kab_cnt_s4 = np.empty(K, dtype=np.float32)
+    kab_vpd_m = np.empty(K, dtype=np.float32)
+    kab_ewma_m = np.empty(K, dtype=np.float32)
+    kab_hist_m = np.empty(K, dtype=np.float32)
+    act0_f = (cnt_lag0 > 0).astype(np.float32)
+    for g in kab_groups:
+        kab_act_rate[g] = act0_f[g].mean()
+        kab_cnt_s4[g] = cnt_sum4[g].sum()
+        kab_vpd_m[g] = vpd_lag0_mean[g].mean()
+        kab_ewma_m[g] = ewma_state[g].mean()
+        kab_hist_m[g] = hist_rate_2016[g].mean()
+
+    wmag = np.hypot(u10_mean, v10_mean)
+    wu = np.divide(u10_mean, wmag, out=np.zeros_like(u10_mean), where=wmag > 1e-4)
+    wv = np.divide(v10_mean, wmag, out=np.zeros_like(v10_mean), where=wmag > 1e-4)
+    upwind_k = np.zeros(K, dtype=np.float32)
+    if len(nb_src) > 0:
+        align = np.maximum(0.0, wu[nb_src] * nb_ux + wv[nb_src] * nb_uy)
+        np.add.at(upwind_k, nb_src, align * cnt_lag0[nb_dst])
+
+    aktif_k = np.flatnonzero(cnt_lag0 > 0)
+    dist_aktif = np.minimum(cKDTree(kec_coords_km[aktif_k]).query(kec_coords_km, k=1)[0].astype(np.float32), 250.0) if len(aktif_k) > 0 else np.full(K, 250.0, dtype=np.float32)
+
+    woy_f = float(woy_int)
+    sin_w = math.sin(2 * math.pi * woy_f / 52.1775)
+    cos_w = math.cos(2 * math.pi * woy_f / 52.1775)
+
+    prov_id_val = PROV_ORDER_V13.index(prov_name) if prov_name in PROV_ORDER_V13 else 0
+    kab_cats = meta.get("kab_categories", [])
+    kab_cat_map = {str(nm): idx for idx, nm in enumerate(kab_cats)}
+    kab_id_arr = np.array([kab_cat_map.get(f"{prov_name}::{kb}", -1) for kb in kab_gadm_list], dtype=np.int32)
+
+    has_gt_local = gt_df is not None and len(gt_df) > 0
+    gt_cnt_kec = _agg1d("gt_cnt", "sum") if has_gt_local else np.full(K, np.nan, dtype=np.float32)
+    gt_cells_kec = (
+        np.array([(base["gt_cnt"].to_numpy()[g] > 0).sum() for g in kec_groups], dtype=np.int32)
+        if has_gt_local else np.zeros(K, dtype=np.int32)
+    )
+
+    kec_df = pd.DataFrame({
+        "kec_key": uniq_keys,
+        "kecamatan": kec_display,
+        "kab_gadm": kab_gadm_list,
+        "kabupaten": kab_gaul_list,
+        "lat": kec_lat.astype(np.float32),
+        "lon": kec_lon.astype(np.float32),
+        "gt_cnt": gt_cnt_kec,
+        "gt_cells": gt_cells_kec,
+        "n_cells": n_cells_kec,
+        "wc_tree_mean": _agg1d("wc_tree", "mean"),
+        "wc_shrub_mean": wc_shrub_mean,
+        "wc_grass_mean": _agg1d("wc_grass", "mean"),
+        "wc_crop_mean": _agg1d("wc_crop", "mean"),
+        "wc_built_mean": _agg1d("wc_built", "mean"),
+        "wc_water_mean": _agg1d("wc_water", "mean"),
+        "wc_wetland_mean": _agg1d("wc_wetland", "mean"),
+        "loss_pre2016_mean": _agg1d("loss_pre2016", "mean"),
+        "tree2000_mean": _agg1d("tree2000", "mean"),
+        "peat_ml_mean": peat_ml_mean,
+        "peat_ml_max": peat_ml_max,
+        "elev_mean": _agg1d("elev_mean", "mean"),
+        "peat_x_shrub_mean": peat_ml_mean * wc_shrub_mean,
+        "rain_lag0_mean": rain_lag0_mean,
+        "rain_lag0_min": rain_lag0_min,
+        "rain_4w_mean": rain_4w_mean,
+        "rain_4w_min": rain_4w_min,
+        "rain_9w_mean": rain_9w_mean,
+        "rain_13w_mean": rain_13w_mean,
+        "dry_4w_mean": dry_4w_mean,
+        "dry_4w_max": dry_4w_max,
+        "rain_ratio_1w_13w": rain_lag0_mean / (rain_13w_mean / 13.0 + 1.0),
+        "vpd_lag0_mean": vpd_lag0_mean,
+        "vpd_lag0_max": vpd_lag0_max,
+        "vpd_4w_mean": vpd_4w_mean,
+        "vpd_delta4w_mean": vpd_delta4w_mean,
+        "tmax_lag0_max": tmax_lag0_max,
+        "wind_lag0_mean": wind_lag0_mean,
+        "wind_lag0_max": wind_lag0_max,
+        "soil_moist_

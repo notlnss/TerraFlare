@@ -1,0 +1,19 @@
+{
+  "version": "13.1-local-archive",
+  "step_deg": 0.05,
+  "provinces": [
+    "Riau",
+    "Jambi",
+    "Sumatera Selatan",
+    "Kalimantan Barat",
+    "Kalimantan Tengah"
+  ],
+  "n_cells_total": 17088,
+  "has_static_grid": true,
+  "has_kabupaten_geojson": true,
+  "has_firms_daily_archive": true,
+  "firms_start_date": "2023-01-01",
+  "firms_end_date": "2026-12-21",
+  "firms_active_rows": 91007,
+  "generated_at_utc": "2026-12-22T04:18:55.451357+00:00"
+}

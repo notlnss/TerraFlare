@@ -4418,33 +4418,22 @@ with tab_peta:
                 cols_show = [c for c in cols_show if c in export_df.columns]
                 st.dataframe(export_df[cols_show], width="stretch", hide_index=True)
     else:
-        preview_map = folium.Map(
-            location=PREVIEW_MAP_CENTER,
-            zoom_start=PREVIEW_MAP_ZOOM,
-            tiles=None,
-        )
         try:
             theme_type = st.context.theme.type
         except Exception:
             theme_type = "light"
-        if theme_type == "dark":
-            folium.TileLayer(
-                tiles="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
-                attr="CartoDB",
-                name="CartoDB dark matter",
-                subdomains="abcd",
-                max_zoom=20,
-            ).add_to(preview_map)
-        else:
-            folium.TileLayer("OpenStreetMap", name="OpenStreetMap").add_to(preview_map)
-            folium.TileLayer(
-                tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-                attr="Google Satellite Hybrid",
-                name="Google Satellite Hybrid",
-                overlay=False,
-                control=True,
-            ).add_to(preview_map)
-        folium.LayerControl().add_to(preview_map)
+        blank_bg = "#1e222a" if theme_type == "dark" else "#f1f5f9"
+        preview_map = folium.Map(
+            location=PREVIEW_MAP_CENTER,
+            zoom_start=PREVIEW_MAP_ZOOM,
+            tiles=None,
+            attribution_control=False,
+        )
+        preview_map.get_root().header.add_child(
+            folium.Element(
+                f"<style>.leaflet-container {{ background: {blank_bg} !important; }}</style>"
+            )
+        )
         st_folium(preview_map, width=None, height=360, returned_objects=[])
         st.caption("Belum ada prediksi. Pilih provinsi dan minggu target di sidebar, lalu tekan Jalankan prediksi.")
 
